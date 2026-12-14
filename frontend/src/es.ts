@@ -21,7 +21,7 @@ const es = {
     "Main Title Line 1": "Salud Emocional y ",
     "Main Title Line 2": "Neurociencia para el ",
     "Main Title Line 3": "Desarrollo de Andalucía",
-    "Subtitle": "Proyecto de investigación de la Universidad de Sevilla desarrollado por los grupos de investigación <neuro>Neurociencia del Bienestar</neuro> e <indrho>INDHRO</indrho>  (Investigación y Desarrollo de Recursos Humanos y Organizaciones)", 
+    "Subtitle": "Proyecto de investigación de la Universidad de Sevilla desarrollado por los grupos de investigación <neuro>Neurociencia del Bienestar</neuro> e <indrho>INDHRO</indrho>  (Investigación y Desarrollo de Recursos Humanos y Organizaciones)",
     "Subtitle2": "Financiado por la <centra>Fundación Centro de Estudios Andaluces (CENTRA)</centra>",
     "About SENDA": "Sobre SENDA",
     "Platform": "Plataforma",
@@ -245,11 +245,15 @@ const es = {
     "Delete Assignment Confirmation": "¿Eliminar la asignación de",
     "Activa": "Activa",
     "Completada": "Completada",
-  
+
     // Physiological Data
     "Physiological Data Title": "Datos fisiológicos",
     "Physiological Subtitle": "Consulta, filtra y analiza el histórico de monitorización",
     "All": "Todos",
+    'Export Format': 'Formato de Exportado',
+    'Export Mode Long Pivot': 'Matriz 14 Días (1 Fila/Participante)',
+    'Export Mode Raw': 'Datos Crudos (Minuto a Minuto)',
+    'Export Mode Daily': 'Resumen Longitudinal (1 Fila/Día)',
     "Active": "Activo",
     "Completed": "Completado",
     "Export CSV": "Exportar a CSV",
