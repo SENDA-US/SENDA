@@ -24,6 +24,14 @@ def parse_time(value, fallback):
         return fallback
 
 
+def _sync_start_for_assignment(cursor, assignment, now):
+    if cursor.assignment_id != assignment.id:
+        return assignment.start_date, True
+    if cursor.last_synced_at:
+        return cursor.last_synced_at, False
+    return now - timedelta(days=90), False
+
+
 def extract_sleep(point, now):
     interval = point.get('interval', {})
     summary = point.get('summary', {})
@@ -147,7 +155,7 @@ def extract_steps(point, now):
     start_time = parse_time(interval.get('startTime'), now)
     end_time = parse_time(interval.get('endTime'), now)
     raw_value = point.get('count')
-    value = float(raw_value) if raw_value is not None and float(raw_value) > 0 else None
+    value = float(raw_value) if raw_value is not None and float(raw_value) >= 0 else None
     return [(VariableType.STEPS, start_time, value, start_time, end_time)]
 
 
@@ -159,7 +167,7 @@ def extract_distance(point, now):
     
     value = (
         float(millimeters) / 1_000_000.0
-        if millimeters is not None and float(millimeters) > 0
+        if millimeters is not None and float(millimeters) >= 0
         else None
     )
     return [(VariableType.DISTANCE, start_time, value, start_time, end_time)]
@@ -449,7 +457,7 @@ def sync_all_users_data():
             participant=account.participant,
             start_date__lte=now,
             real_end_date__isnull=True
-        ).first()
+        ).order_by('-start_date').first()
 
         if not assignment:
             continue
@@ -489,15 +497,13 @@ def sync_all_users_data():
                 token_invalid = False
                 page_count = 0
                 MAX_PAGES = 5000
-                max_seen_time = cursor.last_synced_at
+                since, assignment_changed = _sync_start_for_assignment(
+                    cursor, assignment, now
+                )
+                max_seen_time = None if assignment_changed else cursor.last_synced_at
 
                 base_params = {}
                 endpoint_path = endpoint['endpoint_path']
-
-                if cursor.last_synced_at:
-                    since = cursor.last_synced_at
-                else:
-                    since = now - timedelta(days=90)
 
                 fecha_filtro = since.strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -581,6 +587,9 @@ def sync_all_users_data():
 
                 if max_seen_time:
                     cursor.last_synced_at = max_seen_time
+                elif assignment_changed:
+                    cursor.last_synced_at = None
+                cursor.assignment = assignment
                 cursor.last_sync_started_at = now
                 cursor.last_sync_finished_at = timezone.now()
                 cursor.last_sync_records = len(all_points)
@@ -602,6 +611,8 @@ def sync_all_users_data():
 
                     for (variable_type, physical_time, metric_value, start_time, end_time) in extracted:
                         if physical_time is None:
+                            continue
+                        if physical_time < assignment.start_date:
                             continue
 
                         if (metric_value is None and variable_type not in

@@ -322,7 +322,7 @@ class SyncLog(models.Model):
 
 class SyncCursor(models.Model):
     """
-    Estado de sincronización incremental por (cuenta, endpoint).
+    Estado de sincronización incremental por (cuenta, endpoint y asignación).
     Guarda el timestamp del último dataPoint descargado con éxito.
     Sirve para que cada ciclo pida a Google solo lo nuevo.
     """
@@ -331,6 +331,13 @@ class SyncCursor(models.Model):
         GoogleAccount,
         on_delete=models.CASCADE,
         related_name='sync_cursors',
+    )
+    assignment = models.ForeignKey(
+        Assignment,
+        on_delete=models.SET_NULL,
+        related_name='sync_cursors',
+        null=True,
+        blank=True,
     )
     endpoint = models.CharField(max_length=100)
     last_synced_at = models.DateTimeField(

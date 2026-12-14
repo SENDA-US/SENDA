@@ -1,5 +1,6 @@
 from django.core.management.base import BaseCommand
 from django.db.models import Max
+from django.utils import timezone
 from google_health.models import (
     GoogleAccount, PhysiologicalData, SyncCursor, VariableType,
 )
@@ -48,7 +49,10 @@ class Command(BaseCommand):
 
         for account in accounts:
             self.stdout.write(f'\n=== {account.email} ===')
-            assignment = account.participant.assignments.order_by('-start_date').first()
+            assignment = account.participant.assignments.filter(
+                start_date__lte=timezone.now(),
+                real_end_date__isnull=True,
+            ).order_by('-start_date').first()
             if not assignment:
                 self.stdout.write(self.style.WARNING('  Sin assignment, se omite'))
                 continue
@@ -63,7 +67,10 @@ class Command(BaseCommand):
                 cursor, created = SyncCursor.objects.update_or_create(
                     google_account=account,
                     endpoint=endpoint,
-                    defaults={'last_synced_at': last},
+                    defaults={
+                        'last_synced_at': last,
+                        'assignment': assignment,
+                    },
                 )
                 estado = 'creado' if created else 'actualizado'
                 self.stdout.write(

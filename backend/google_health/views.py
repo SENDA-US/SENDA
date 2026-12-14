@@ -1228,6 +1228,13 @@ def api_export_physiological_data(request):
 
     export_type = request.GET.get('type')
     export_format = request.GET.get('format', 'csv')
+    export_mode = request.GET.get('mode', 'raw')
+
+    EXCLUDED_VARS = {
+        'SLEEP_MINUTES_TO_FALL_ASLEEP', 'SLEEP_AFTER_WAKE_UP',
+        'ACTIVE_ZONE_MINUTES', 'HR_ZONE_FAT_BURN', 
+        'HR_ZONE_CARDIO', 'HR_ZONE_PEAK'
+    }
 
     rows = []
 
@@ -1357,203 +1364,434 @@ def api_export_physiological_data(request):
         # =====================================================
 
         from zoneinfo import ZoneInfo
-
         local_tz = ZoneInfo("Europe/Madrid")
-
-        pivot_data = {}
-        variables_found = set()
-
-        for item in qs.order_by('-physical_time').iterator(chunk_size=2000):
-
-            if not item.assignment:
-                continue
-
-            participant = item.assignment.participant
-            fitbit = item.assignment.fitbit
-
-            if not participant or not fitbit:
-                continue
-
-            participant_code_value = participant.participant_code
-            fitbit_code_value = fitbit.fitbit_code
-
-            # -------------------------------------------------
-            # Convertir UTC -> Europe/Madrid
-            # -------------------------------------------------
-
-            local_time = item.physical_time.astimezone(local_tz)
-            time_key = local_time.replace(microsecond=0)
-
-            # -------------------------------------------------
-            # CLAVE DE LA FILA
-            # -------------------------------------------------
-            # Para SLEEP_START y SLEEP_END agrupamos por DÍA
-            # (así el start y el end de la misma noche caen en la misma fila)
-            if item.variable_type.startswith('SLEEP_'):
-                # Si la hora es antes del mediodía, es parte de la noche anterior
-                if time_key.hour < 12:
-                    from datetime import timedelta
-                    sleep_day = (time_key - timedelta(days=1)).date()
-                else:
-                    sleep_day = time_key.date()
-
-                row_key = (
-                    participant_code_value,
-                    fitbit_code_value,
-                    sleep_day
-                )
-            else:
-                row_key = (
-                    participant_code_value,
-                    fitbit_code_value,
-                    time_key
-                )  
-
-            if row_key not in pivot_data:
-
-                pivot_data[row_key] = {
-                    'participant_code': participant_code_value,
-                    'fitbit_code': fitbit_code_value,
-                    'physical_time': time_key,
-                    'variables': {}
-                }
-            else:
-                # Actualizamos physical_time a la hora más reciente de la noche
-                if time_key > pivot_data[row_key]['physical_time']:
-                    pivot_data[row_key]['physical_time'] = time_key
-
-            # -------------------------------------------------
-            # VARIABLE -> VALOR
-            # -------------------------------------------------
-
-            val = item.metric_value
-            
-            if item.variable_type in ('SLEEP_START', 'SLEEP_END'):
-                # Guardamos la hora completa (con fecha, hora, minuto, segundo)
-                pivot_data[row_key]['variables'][item.variable_type] = time_key.isoformat()
-                # Actualizamos physical_time al más reciente (para el orden)
-                if time_key > pivot_data[row_key]['physical_time']:
-                    pivot_data[row_key]['physical_time'] = time_key
-
-            elif val is not None and float(val) > 0:
-                try:
-                    num_val = float(val)
-
-                    # Convertimos a texto para que CSV y XLSX muestren siempre el punto decimal
-                    if num_val.is_integer():
-                        formatted_value = str(int(num_val))
-                    else:
-                        formatted_value = format(num_val, '.15g')
-
-                    pivot_data[row_key]['variables'][item.variable_type] = formatted_value
-
-                except (ValueError, TypeError):
-                    pivot_data[row_key]['variables'][item.variable_type] = str(val)
-
-            else:
-                pivot_data[row_key]['variables'][item.variable_type] = '-'  # -, null o nada (en excel)
-
-
-        # =====================================================
-        # DETECCIÓN DE MODO SUEÑO
-        # =====================================================
-
-        # Detectar si la exportación incluye alguna variable de sueño (SLEEP_*)
-        # En ese caso:
-        #   - NO se incluye physical_time
-        #   - SÍ se incluyen SLEEP_START y SLEEP_END
-        if variable_type:
-            selected_vars = [v.strip() for v in variable_type.split(',') if v.strip()]
-            only_sleep = any(v.startswith('SLEEP_') for v in selected_vars)
-        else:
-            # Sin filtro: miramos si en los datos aparecen variables SLEEP_*
-            only_sleep = any(v.startswith('SLEEP_') for v in variables_found)
-
-            
-        # =====================================================
-        # ORDEN DE VARIABLES
-        # =====================================================
-
-        sleep_bounds = ['SLEEP_START', 'SLEEP_END']
-
-        if variable_type:
-            ordered_variables = [
-                v.strip() for v in variable_type.split(',')
-                if v.strip() in variables_found
-                or v.strip() in [c[0] for c in VariableType.choices]
-            ]
-
-            if only_sleep:
-                # Añadir SLEEP_START y SLEEP_END si no están ya en la lista
-                for sb in sleep_bounds:
-                    if sb not in ordered_variables:
-                        ordered_variables.insert(0, sb)
-                # Ordenar: primero SLEEP_START, luego SLEEP_END, luego el resto
-                ordered_variables = sorted(
-                    ordered_variables,
-                    key=lambda v: sleep_bounds.index(v) if v in sleep_bounds else 99
-                )
-        else:
-            # Sin filtro: mostramos todas las variables del sistema
-            ordered_variables = [choice[0] for choice in VariableType.choices]
-
-            if only_sleep:
-                # Aseguramos que SLEEP_START y SLEEP_END estén al principio
-                for sb in reversed(sleep_bounds):
-                    if sb in ordered_variables:
-                        ordered_variables.remove(sb)
-                    ordered_variables.insert(0, sb)
-
-        # Añadir cualquier variable que aparezca en los datos pero no esté en la lista
-        remaining_variables = sorted(variables_found - set(ordered_variables))
-        ordered_variables.extend(remaining_variables)
-
-        # =====================================================
-        # CABECERA
-        # =====================================================
-
         rows = []
 
-        header = [
-            'participant_code',
-            'fitbit_code',
-        ]
 
-        if not only_sleep:
-            header.append('physical_time')
+        # -------------------------------------------------------
+        # MODO 1: DATOS EN BRUTO (Minuto a minuto / Base Masiva)
+        # -------------------------------------------------------
 
-        header.extend(ordered_variables)
+        if export_mode == 'raw':
 
-        rows.append(header)
+            pivot_data = {}
+            variables_found = set()
 
-        # =====================================================
-        # DATOS
-        # =====================================================
+            for item in qs.order_by('-physical_time').iterator(chunk_size=2000):
 
-        sorted_rows = sorted(
-            pivot_data.values(),
-            key=lambda row: row['physical_time'],
-            reverse=True
-        )
+                if not item.assignment:
+                    continue
 
-        for row in sorted_rows:
+                participant = item.assignment.participant
+                fitbit = item.assignment.fitbit
 
-            row_data = [
-                row['participant_code'],
-                row['fitbit_code'],
+                if not participant or not fitbit:
+                    continue
+
+                participant_code_value = participant.participant_code
+                fitbit_code_value = fitbit.fitbit_code
+
+                # -------------------------------------------------
+                # Convertir UTC -> Europe/Madrid
+                # -------------------------------------------------
+
+                local_time = item.physical_time.astimezone(local_tz)
+                time_key = local_time.replace(microsecond=0)
+
+                # -------------------------------------------------
+                # CLAVE DE LA FILA
+                # -------------------------------------------------
+                # Para SLEEP_START y SLEEP_END agrupamos por DÍA
+                # (así el start y el end de la misma noche caen en la misma fila)
+                if item.variable_type.startswith('SLEEP_'):
+                    # Si la hora es antes del mediodía, es parte de la noche anterior
+                    if time_key.hour < 12:
+                        from datetime import timedelta
+                        sleep_day = (time_key - timedelta(days=1)).date()
+                    else:
+                        sleep_day = time_key.date()
+
+                    row_key = (
+                        participant_code_value,
+                        fitbit_code_value,
+                        sleep_day
+                    )
+                else:
+                    row_key = (
+                        participant_code_value,
+                        fitbit_code_value,
+                        time_key
+                    )  
+
+                if row_key not in pivot_data:
+
+                    pivot_data[row_key] = {
+                        'participant_code': participant_code_value,
+                        'fitbit_code': fitbit_code_value,
+                        'physical_time': time_key,
+                        'variables': {}
+                    }
+                else:
+                    # Actualizamos physical_time a la hora más reciente de la noche
+                    if time_key > pivot_data[row_key]['physical_time']:
+                        pivot_data[row_key]['physical_time'] = time_key
+
+                # -------------------------------------------------
+                # VARIABLE -> VALOR
+                # -------------------------------------------------
+
+                val = item.metric_value
+                
+                if item.variable_type in ('SLEEP_START', 'SLEEP_END'):
+                    # Guardamos la hora completa (con fecha, hora, minuto, segundo)
+                    pivot_data[row_key]['variables'][item.variable_type] = time_key.isoformat()
+                    # Actualizamos physical_time al más reciente (para el orden)
+                    if time_key > pivot_data[row_key]['physical_time']:
+                        pivot_data[row_key]['physical_time'] = time_key
+
+                elif val is not None and float(val) > 0:
+                    try:
+                        num_val = float(val)
+
+                        # Convertimos a texto para que CSV y XLSX muestren siempre el punto decimal
+                        if num_val.is_integer():
+                            formatted_value = str(int(num_val))
+                        else:
+                            formatted_value = format(num_val, '.15g')
+
+                        pivot_data[row_key]['variables'][item.variable_type] = formatted_value
+
+                    except (ValueError, TypeError):
+                        pivot_data[row_key]['variables'][item.variable_type] = str(val)
+
+                else:
+                    pivot_data[row_key]['variables'][item.variable_type] = '-'  # -, null o nada (en excel)
+
+
+            # =====================================================
+            # DETECCIÓN DE MODO SUEÑO
+            # =====================================================
+
+            # Detectar si la exportación incluye alguna variable de sueño (SLEEP_*)
+            # En ese caso:
+            #   - NO se incluye physical_time
+            #   - SÍ se incluyen SLEEP_START y SLEEP_END
+            if variable_type:
+                selected_vars = [v.strip() for v in variable_type.split(',') if v.strip()]
+                only_sleep = any(v.startswith('SLEEP_') for v in selected_vars)
+            else:
+                # Sin filtro: miramos si en los datos aparecen variables SLEEP_*
+                only_sleep = any(v.startswith('SLEEP_') for v in variables_found)
+
+                
+            # =====================================================
+            # ORDEN DE VARIABLES
+            # =====================================================
+
+            sleep_bounds = ['SLEEP_START', 'SLEEP_END']
+
+            if variable_type:
+                ordered_variables = [
+                    v.strip() for v in variable_type.split(',')
+                    if v.strip() in variables_found
+                    or v.strip() in [c[0] for c in VariableType.choices]
+                ]
+
+                if only_sleep:
+                    # Añadir SLEEP_START y SLEEP_END si no están ya en la lista
+                    for sb in sleep_bounds:
+                        if sb not in ordered_variables:
+                            ordered_variables.insert(0, sb)
+                    # Ordenar: primero SLEEP_START, luego SLEEP_END, luego el resto
+                    ordered_variables = sorted(
+                        ordered_variables,
+                        key=lambda v: sleep_bounds.index(v) if v in sleep_bounds else 99
+                    )
+            else:
+                # Sin filtro: mostramos todas las variables del sistema
+                ordered_variables = [choice[0] for choice in VariableType.choices]
+
+                if only_sleep:
+                    # Aseguramos que SLEEP_START y SLEEP_END estén al principio
+                    for sb in reversed(sleep_bounds):
+                        if sb in ordered_variables:
+                            ordered_variables.remove(sb)
+                        ordered_variables.insert(0, sb)
+
+            # Añadir cualquier variable que aparezca en los datos pero no esté en la lista
+            remaining_variables = sorted(variables_found - set(ordered_variables))
+            ordered_variables.extend(remaining_variables)
+
+            # =====================================================
+            # CABECERA
+            # =====================================================
+
+            rows = []
+
+            header = [
+                'participant_code',
+                'fitbit_code',
             ]
 
-            # Solo añadimos physical_time si NO es exportación exclusiva de sueño
             if not only_sleep:
-                row_data.append(row['physical_time'].isoformat())
+                header.append('physical_time')
 
-            for variable in ordered_variables:
-                # El valor ya está guardado correctamente en el pivot
-                # (para SLEEP_START/SLEEP_END es la hora; para el resto es el valor numérico)
-                value = row['variables'].get(variable, '')
-                row_data.append(value)
+            header.extend(ordered_variables)
 
-            rows.append(row_data)
+            rows.append(header)
+
+            # =====================================================
+            # DATOS
+            # =====================================================
+
+            sorted_rows = sorted(
+                pivot_data.values(),
+                key=lambda row: (
+                    row['participant_code'],
+                    row['fitbit_code'],
+                    row['physical_time'],   # ascendente
+                ),
+            )
+
+            for row in sorted_rows:
+
+                row_data = [
+                    row['participant_code'],
+                    row['fitbit_code'],
+                ]
+
+                # Solo añadimos physical_time si NO es exportación exclusiva de sueño
+                if not only_sleep:
+                    row_data.append(row['physical_time'].isoformat())
+
+                for variable in ordered_variables:
+                    # El valor ya está guardado correctamente en el pivot
+                    # (para SLEEP_START/SLEEP_END es la hora; para el resto es el valor numérico)
+                    value = row['variables'].get(variable, '')
+                    row_data.append(value)
+
+                rows.append(row_data)
+
+        
+        # -----------------------------------------------------
+        # MODO 2: RESUMEN LONGITUDINAL (1 Fila por día)
+        # -----------------------------------------------------
+
+        elif export_mode == 'daily':
+            from collections import defaultdict
+            from datetime import timedelta
+
+            daily_data = defaultdict(lambda: {
+                'sums': defaultdict(float),
+                'counts': defaultdict(int),
+                'starts': {},
+                'ends': {}
+            })
+
+            SUM_VARS = {
+                'STEPS', 'DISTANCE', 'SLEEP_LIGHT', 'SLEEP_DEEP', 
+                'SLEEP_REM', 'SLEEP_AWAKE', 'SLEEP_MINUTES_ASLEEP', 'SLEEP_DURATION',
+            }
+
+            COLUMN_MAPPING = {
+                'SLEEP_LIGHT': 'SLLIGH', 'SLEEP_DEEP': 'SLDEEP',
+                'SLEEP_REM': 'SLREM', 'SLEEP_AWAKE': 'SLAWA',
+                'SLEEP_MINUTES_ASLEEP': 'SLMIN',
+                'RESPIRATORY_RATE_NOCTURNAL': 'RRNOC',
+                'RESPIRATORY_RATE_LIGHT': 'RRLIGHT',
+                'RESPIRATORY_RATE_DEEP': 'RRDEEP',
+                'RESPIRATORY_RATE_REM': 'RRREM',
+                'HEART_RATE': 'HR_MEAN', 'HEART_RATE_RESTING': 'HR_REST',
+                'HRV_AVERAGE_MS': 'HRVMS', 'HRV_RMSSD': 'HRVRMSSD',
+                'HRV_NON_REM_HR': 'HRVNOREM', 'HRV_ENTROPY': 'HRVENTR',
+                'STEPS': 'STEPS', 'DISTANCE': 'DISTANCE'
+            }
+
+            for item in qs.order_by('physical_time').iterator(chunk_size=2000):
+                if not item.assignment: continue
+                participant = item.assignment.participant
+                fitbit = item.assignment.fitbit
+                if not participant or not fitbit: continue
+
+                local_time = item.physical_time.astimezone(local_tz)
+                
+                if item.variable_type.startswith('SLEEP_') and local_time.hour < 12:
+                    day_date = (local_time - timedelta(days=1)).date()
+                else:
+                    day_date = local_time.date()
+
+                row_key = (participant.participant_code, fitbit.fitbit_code, day_date)
+                bucket = daily_data[row_key]
+
+                val = item.metric_value
+
+                if item.variable_type == 'SLEEP_START':
+                    if 'SLEEP_START' not in bucket['starts'] or local_time < bucket['starts']['SLEEP_START']:
+                        bucket['starts']['SLEEP_START'] = local_time
+                    continue
+                elif item.variable_type == 'SLEEP_END':
+                    if 'SLEEP_END' not in bucket['ends'] or local_time > bucket['ends']['SLEEP_END']:
+                        bucket['ends']['SLEEP_END'] = local_time
+                    continue
+
+                if val is None: continue
+
+                try: num_val = float(val)
+                except (ValueError, TypeError): continue
+
+                if item.variable_type in SUM_VARS:
+                    bucket['sums'][item.variable_type] += num_val
+                else:
+                    bucket['sums'][item.variable_type] += num_val
+                    bucket['counts'][item.variable_type] += 1
+
+            # Cabeceras para el modo Daily
+            header = ['ID', 'DAY']
+            
+            if variable_type:
+                selected_vars = [v.strip() for v in variable_type.split(',') if v.strip() and v.strip() not in EXCLUDED_VARS]
+            else:
+                selected_vars = [c[0] for c in VariableType.choices if c[0] not in EXCLUDED_VARS]
+
+            ordered_variables = ['SLEEP_START', 'SLEEP_END'] if any(v.startswith('SLEEP_') for v in selected_vars) else []
+            for v in selected_vars:
+                if v not in ordered_variables and v not in ('SLEEP_START', 'SLEEP_END'):
+                    ordered_variables.append(v)
+
+            for var in ordered_variables:
+                header.append(COLUMN_MAPPING.get(var, var))
+            
+            rows.append(header)
+
+            # Datos
+            sorted_keys = sorted(daily_data.keys(), key=lambda k: (k[0], k[2]))
+            for key in sorted_keys:
+                p_code, f_code, day_date = key
+                bucket = daily_data[key]
+                row_data = [p_code, day_date.strftime('%Y-%m-%d')]
+
+                for var in ordered_variables:
+                    if var == 'SLEEP_START':
+                        val = bucket['starts'].get('SLEEP_START')
+                        row_data.append(val.isoformat() if val else '')
+                    elif var == 'SLEEP_END':
+                        val = bucket['ends'].get('SLEEP_END')
+                        row_data.append(val.isoformat() if val else '')
+                    else:
+                        if var not in SUM_VARS:
+                            if bucket['counts'][var] > 0:
+                                avg = bucket['sums'][var] / bucket['counts'][var]
+                                row_data.append(round(avg, 2))
+                            else:
+                                row_data.append('')
+                        else:
+                            if var in bucket['sums']:
+                                row_data.append(round(bucket['sums'][var], 2))
+                            else:
+                                row_data.append('')
+
+                rows.append(row_data)
+
+
+        # -----------------------------------------------------------------------------
+        # MODO 3: EXCEL LONG ORDENADO (1 fila por participante, 14 días por variable)
+        # -----------------------------------------------------------------------------
+        elif export_mode == 'long_pivot':
+            from collections import defaultdict
+            from datetime import timedelta
+
+            # 1. Agrupar y calcular los datos diarios por participante
+            # Estructura: { p_code: { fecha: { variable: valor } } }
+            participant_daily = defaultdict(lambda: defaultdict(dict))
+            temp_sums = defaultdict(lambda: defaultdict(float))
+            temp_counts = defaultdict(lambda: defaultdict(int))
+
+            SUM_VARS = {
+                'SLEEP_DURATION', 'STEPS', 'DISTANCE', 'SLEEP_LIGHT', 
+                'SLEEP_DEEP', 'SLEEP_REM', 'SLEEP_AWAKE', 'SLEEP_MINUTES_ASLEEP',
+            }
+
+            for item in qs.order_by('physical_time').iterator(chunk_size=2000):
+                if not item.assignment or not item.assignment.participant:
+                    continue
+                
+                p_code = item.assignment.participant.participant_code
+                local_time = item.physical_time.astimezone(local_tz)
+                
+                # Asignación de día (el sueño antes de las 12:00 pertenece al día anterior)
+                if item.variable_type.startswith('SLEEP_') and local_time.hour < 12:
+                    day_date = (local_time - timedelta(days=1)).date()
+                else:
+                    day_date = local_time.date()
+
+                val = item.metric_value
+                if val is None: continue
+                
+                try: num_val = float(val)
+                except (ValueError, TypeError): continue
+
+                key = (p_code, day_date)
+                temp_sums[key][item.variable_type] += num_val
+                if item.variable_type not in SUM_VARS:
+                    temp_counts[key][item.variable_type] += 1
+
+            # Consolidar sumas y medias
+            for key, sums in temp_sums.items():
+                p_code, day_date = key
+                for var, sum_val in sums.items():
+                    if var in SUM_VARS:
+                        participant_daily[p_code][day_date][var] = round(sum_val, 2)
+                    else:
+                        count = temp_counts[key][var]
+                        participant_daily[p_code][day_date][var] = round(sum_val / count, 2) if count > 0 else ''
+
+            # 2. Definir las variables y su orden (excluyendo las que el investigador no quiere)
+            COLUMN_MAPPING = {
+                'SLEEP_LIGHT': 'SLLIGH', 'SLEEP_DEEP': 'SLDEEP',
+                'SLEEP_REM': 'SLREM', 'SLEEP_AWAKE': 'SLAWA',
+                'SLEEP_MINUTES_ASLEEP': 'SLMIN',
+                'RESPIRATORY_RATE_NOCTURNAL': 'RRNOC',
+                'RESPIRATORY_RATE_LIGHT': 'RRLIGHT',
+                'RESPIRATORY_RATE_DEEP': 'RRDEEP',
+                'RESPIRATORY_RATE_REM': 'RRREM',
+                'HEART_RATE': 'HR_MEAN', 'HEART_RATE_RESTING': 'HR_REST',
+                'HRV_AVERAGE_MS': 'HRVMS', 'HRV_RMSSD': 'HRVRMSSD',
+                'HRV_NON_REM_HR': 'HRVNOREM', 'HRV_ENTROPY': 'HRVENTR',
+                'STEPS': 'STEPS', 'DISTANCE': 'DISTANCE'
+            }
+
+            if variable_type:
+                selected_vars = [v.strip() for v in variable_type.split(',') if v.strip() and v.strip() not in EXCLUDED_VARS]
+            else:
+                selected_vars = list(COLUMN_MAPPING.keys())
+
+            # 3. Generar Cabecera
+            # Formato: ID, SLLIGH_1, SLLIGH_2...14, SLDEEP_1...14, etc.
+            header = ['ID']
+            for var in selected_vars:
+                mapped_name = COLUMN_MAPPING.get(var, var)
+                for d in range(1, 15):
+                    header.append(f"{mapped_name}_{d}")
+            rows.append(header)
+
+            # 4. Generar una fila por participante
+            for p_code in sorted(participant_daily.keys()):
+                daily_dict = participant_daily[p_code]
+                if not daily_dict: continue
+
+                # Encontrar el primer día de registro para usarlo como Día 1
+                start_date = min(daily_dict.keys())
+                
+                row_data = [p_code]
+                for var in selected_vars:
+                    for d in range(1, 15):
+                        current_date = start_date + timedelta(days=d-1)
+                        # Buscar el valor para esa variable en ese día
+                        val = daily_dict.get(current_date, {}).get(var, '')
+                        row_data.append(val)
+                
+                rows.append(row_data)
+
 
         # =====================================================
         # NOMBRE DEL ARCHIVO
@@ -1575,6 +1813,13 @@ def api_export_physiological_data(request):
             name_parts.append(
                 status_filter.lower()
             )
+
+        if export_mode == 'daily':
+            name_parts.append('daily')
+        elif export_mode == 'long_pivot':
+            name_parts.append('long_pivot')
+        else:
+            name_parts.append('raw')
 
         file_root = (
             "_".join(name_parts)
@@ -1598,41 +1843,95 @@ def api_export_physiological_data(request):
     # =========================================================
 
     if export_format == 'xlsx':
-
         import openpyxl
+        from openpyxl.styles import PatternFill, Font, Alignment
+        from openpyxl.cell import WriteOnlyCell
+        from openpyxl.utils import get_column_letter
 
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Datos"
+        COLORS = {
+            'base':     {'header': '1E3A8A', 'cell': 'DBEAFE'},
+            'sleep':    {'header': 'C2410C', 'cell': 'FFEDD5'},
+            'heart':    {'header': 'BE123C', 'cell': 'FFE4E6'},
+            'resp':     {'header': '15803D', 'cell': 'DCFCE7'},
+            'activity': {'header': '6B21A8', 'cell': 'F3E8FF'},
+            'default':  {'header': '374151', 'cell': 'F3F4F6'},
+        }
 
+        def get_category(col_name):
+            col = str(col_name).upper()
+            if col in ['ID', 'PARTICIPANT_CODE', 'FITBIT_CODE', 'DAY', 'PHYSICAL_TIME']:
+                return 'base'
+            if 'SLEEP' in col or col in ['SLLIGH', 'SLDEEP', 'SLREM', 'SLAWA', 'SLMIN']:
+                return 'sleep'
+            if 'HEART' in col or 'HR' in col:
+                return 'heart'
+            if 'RESPIRATORY' in col or 'RR' in col:
+                return 'resp'
+            if 'STEPS' in col or 'DISTANCE' in col or 'ACT' in col:
+                return 'activity'
+            return 'default'
+
+        total_rows = len(rows)
+        # Umbral: por encima de esto NO pintamos celdas (solo cabecera).
+        # 20k filas * 20 cols = 400k celdas; por encima se dispara el tiempo.
+        APPLY_CELL_COLORS = total_rows <= 20000
+        APPLY_HEADER_COLORS = total_rows <= 200000  # la cabecera sola es barata
+
+        wb = openpyxl.Workbook(write_only=True)
+        ws = wb.create_sheet("Datos")
+
+        # ── Cabecera ────────────────────────────────────────────
+        header_row = rows[0] if rows else []
+        header_cell_colors = []  # color claro por índice de columna (para datos)
+        header_cells = []
+        for col_name in header_row:
+            cat = get_category(col_name)
+            header_cell_colors.append(COLORS[cat]['cell'])
+
+            cell = WriteOnlyCell(ws, value=col_name)
+            if APPLY_HEADER_COLORS:
+                cell.fill = PatternFill(
+                    start_color=COLORS[cat]['header'],
+                    end_color=COLORS[cat]['header'],
+                    fill_type="solid",
+                )
+                cell.font = Font(color="FFFFFF", bold=True)
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            header_cells.append(cell)
+        if header_cells:
+            ws.append(header_cells)
+
+        # ── Datos ───────────────────────────────────────────────
+        for row in rows[1:]:
+            if APPLY_CELL_COLORS:
+                data_cells = []
+                for idx, val in enumerate(row):
+                    cell = WriteOnlyCell(ws, value=val)
+                    bg = header_cell_colors[idx] if idx < len(header_cell_colors) else 'FFFFFF'
+                    cell.fill = PatternFill(start_color=bg, end_color=bg, fill_type="solid")
+                    data_cells.append(cell)
+                ws.append(data_cells)
+            else:
+                # Camino rápido: append directo, sin crear objetos
+                ws.append(row)
+
+        # ── Anchos de columna (en Python puro, sin tocar la hoja) ──
+        col_widths = {}
         for row in rows:
-            ws.append(row)
+            for i, val in enumerate(row):
+                if val is None:
+                    continue
+                length = len(str(val))
+                if length > col_widths.get(i, 0):
+                    col_widths[i] = length
+        for i, w in col_widths.items():
+            ws.column_dimensions[get_column_letter(i + 1)].width = min(w + 2, 40)
 
-        # Ajustar automáticamente el ancho de las columnas
-        for column_cells in ws.columns:
-
-            max_length = 0
-            column_letter = column_cells[0].column_letter
-
-            for cell in column_cells:
-
-                if cell.value is not None:
-                    max_length = max(
-                        max_length,
-                        len(str(cell.value))
-                    )
-
-            ws.column_dimensions[
-                column_letter
-            ].width = min(
-                max_length + 2,
-                40
-            )
+        # freeze_panes en write_only no está soportado en todas las versiones;
+        # si tu openpyxl >= 3.0 lo permite, puedes añadirlo; si no, omítelo.
 
         output = io.BytesIO()
-
         wb.save(output)
-
         output.seek(0)
 
         response = HttpResponse(
@@ -1640,9 +1939,8 @@ def api_export_physiological_data(request):
             content_type=(
                 'application/vnd.openxmlformats-officedocument.'
                 'spreadsheetml.sheet'
-            )
+            ),
         )
-
         response['Content-Disposition'] = (
             f'attachment; filename="{file_root}.xlsx"'
         )
@@ -2365,7 +2663,7 @@ def api_admin_create_researcher(request):
         reply_to=['admin@sendaproject.es'],
     )
     email_msg.attach_alternative(html_content, "text/html")
-    email_msg.send(fail_silently=False)
+    email_msg.send(fail_silently=True)
 
     return _json_response(request, {'ok': True, 'email': email})
 
